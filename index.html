@@ -36,17 +36,15 @@
     likes: 0, dislikes: 0, comments: 0,
     myVote: 0,                                   // 1 = liked, -1 = disliked, 0 = no vote
 
-    // OPTIONAL. Leave "media" out entirely for a plain card.
+    // OPTIONAL. Only for audio hosted on your platform. Leave "media" out entirely for a plain card.
+    // Paid posts work the same way: no media block, so no player is shown.
     media: {
-      kind: "audio",                             // hosted on your platform: shows the player
       cover: "https://.../cover.jpg",
       tracks: [{ id: "t1", title: "Track name", plays: 28,
                  duration: 2145,                 // seconds
                  src: "https://.../file.mp3",    // leave out if you drive playback yourself
                  waveform: [0.2, 0.5, 0.9] }]    // optional peaks 0..1 (~100-200 values)
     }
-    // or, when the audio lives somewhere else:
-    // media: { kind: "external", url: "https://patreon.com/...", label: "Listen on Patreon" }
   }
 
   HANDLERS (all optional; a missing handler simply disables that interaction)
@@ -248,7 +246,7 @@
   .post-card-play-button.small { width: 30px; height: 30px; grid-area: auto; }   /* the buttons inside the track list */
   .post-card-play-button.small svg { width: 13px; height: 13px; }
   .post-card-play-button:focus-visible, .post-card-queue-button:focus-visible, .post-card-waveform:focus-visible,
-  .post-card-comment-timestamp-toggle:focus-visible, .post-card-external-link:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 2px; }
+  .post-card-comment-timestamp-toggle:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 2px; }
   .post-card-player-text { grid-area: text; min-width: 0; }
   .post-card-player-title { font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
   .post-card-player-stats { font-size: 13px; color: var(--post-card-text-muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
@@ -286,12 +284,6 @@
   .post-card-queue-button:hover { background: #ffffff0d; color: var(--post-card-text-secondary); }
   .post-card-queue-button svg { width: 18px; height: 18px; }
 
-  /* "Listen on Patreon" style button for audio hosted elsewhere */
-  .post-card-external-link { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; text-decoration: none;
-                             padding: 9px 16px; border-radius: 999px; font-size: 14px; font-weight: 700; color: #fff;
-                             background: linear-gradient(135deg, #8b4df0, #b25cf0); }
-  .post-card-external-link svg { width: 16px; height: 16px; }
-  .post-card-external-link:hover { filter: brightness(1.12); }
 
   /* phones: tighter padding, smaller cover art, hide the per-track play counts */
   @media (max-width: 520px) {
@@ -329,7 +321,6 @@ const ICON_PATHS = {
   pause:   '<path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/>',
   queue:   '<path d="M4 7h11M4 12h11M4 17h6M18 13v6l4-3z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="currentColor"/>',
   clock:   '<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>',
-  externalLink: '<path d="M14 4h6v6m0-6L11 13M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
   warning: '<path d="M12 3l10 18H2L12 3zm0 7v5m0 3v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
 };
 
@@ -801,7 +792,7 @@ function createPostCard(postData, handlers = {}, options = {}) {
   }
 
   /* -------------------------------------------------------------------
-     MEDIA SECTION (audio player or external link)
+     MEDIA SECTION (the hosted-audio player)
      ------------------------------------------------------------------- */
 
   /* The track currently shown in the player: the selected one, or the first one as a fallback. */
@@ -810,26 +801,14 @@ function createPostCard(postData, handlers = {}, options = {}) {
     return tracks.find(track => track.id === postState.playback.trackId) || tracks[0];
   }
 
-  /* Builds the block between the text and the footer.
-     - media.kind "external": just a "Listen on ..." link button.
-     - media.kind "audio":    the full player (play button, title, waveform, cover, comment box, track list). */
+  /* Builds the audio player block between the text and the footer: play button, title, waveform, cover art,
+     comment box and track list. Only called for posts that have a media block. */
   function buildMediaSection() {
     const media = postState.media;
     const section = createElementWithClass('section', 'post-card-media');
     section.setAttribute('aria-label', 'Audio');
 
-    // Audio hosted somewhere else: nothing to play here, only a link out (opens in a new tab).
-    if (media.kind === 'external') {
-      const link = createElementWithClass('a', 'post-card-external-link');
-      link.href = media.url;
-      link.target = '_blank';
-      link.rel = 'noopener noreferrer';     // stops the opened page from getting access to this one
-      link.append(createIcon('externalLink'), document.createTextNode(media.label || 'Listen'));
-      section.append(link);
-      return section;
-    }
-
-    // Hosted audio: create the object that remembers the player's DOM pieces, then build them one by one.
+    // Create the object that remembers the player's DOM pieces, then build them one by one.
     mediaRefs = { renderedWaveformKey: null, renderedTrackListKey: null, trackRows: [] };
 
     const hasCover = !!media.cover;
@@ -1262,7 +1241,7 @@ const DEMO_COVER_IMAGE_URL = 'data:image/svg+xml;utf8,' + encodeURIComponent(
 const DEMO_AUDIO_URL = createQuietToneWavUrl(12);
 const DEMO_NOW = Date.now();
 
-/* Three sample posts: (1) hosted audio with two tracks, (2) a plain text post, (3) audio hosted elsewhere. */
+/* Three sample posts: (1) hosted audio with two tracks, (2) a plain text post, (3) a paid post, which is just a normal card with no audio attached. */
 const demoPosts = [
   { id: 'p1', url: '/post/p1', author: { name: 'Sample Author' }, createdAt: DEMO_NOW - 14 * 60e3,
     sensitiveTheme: 'Example warning', title: 'Placeholder title that is long enough to wrap onto a second line in the card',
@@ -1272,7 +1251,7 @@ const demoPosts = [
     type: 'audio', category: 'NSFW', audience: 'F4M',
     tags: ['tag one', 'tag two', 'a longer tag', 'tag four', 'tag five', 'tag six', 'tag seven', 'tag eight'],
     likes: 1, dislikes: 0, comments: 0,
-    media: { kind: 'audio', cover: DEMO_COVER_IMAGE_URL, tracks: [
+    media: { cover: DEMO_COVER_IMAGE_URL, tracks: [
       { id: 't1', title: 'Placeholder track title', plays: 28, duration: 12, src: DEMO_AUDIO_URL, waveform: createFakeWaveformPeaks(160, 1) },
       { id: 't2', title: 'Placeholder track title (alt mix)', plays: 5, duration: 12, src: DEMO_AUDIO_URL, waveform: createFakeWaveformPeaks(160, 4) }] } },
   { id: 'p2', url: '/post/p2', author: { name: 'Another Author', avatarUrl: '' }, createdAt: DEMO_NOW - 3 * 3600e3,
@@ -1280,8 +1259,7 @@ const demoPosts = [
     type: 'text', category: 'SFW', audience: 'A4A', tags: ['one', 'two'], likes: 1240, dislikes: 12, comments: 87, myVote: 1 },
   { id: 'p3', url: '/post/p3', author: { name: 'Paid Creator' }, createdAt: DEMO_NOW - 2 * 86400e3,
     sensitiveTheme: ['Theme A', 'Theme B'], title: 'Paid post with two warnings',
-    type: 'audio', category: 'PAID', tags: ['alpha', 'beta', 'gamma'], likes: 56, dislikes: 3, comments: 9,
-    media: { kind: 'external', url: 'https://example.com/listen', label: 'Listen on Patreon' } }
+    type: 'audio', category: 'PAID', tags: ['alpha', 'beta', 'gamma'], likes: 56, dislikes: 3, comments: 9 }
 ];
 
 /* Writes a message into the status line above the feed. Stands in for "do something in your real app". */
