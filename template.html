@@ -1,0 +1,1321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Post Card Template</title>
+
+<!--
+  POST CARD TEMPLATE  (framework-free, one file, no build step)
+
+  This top block is only the "contract": what you pass in and what you get back.
+  Every function further down is explained right where it lives.
+
+  USAGE
+      const card = createPostCard(postData, handlers, options);
+      container.append(card);
+
+      card.updatePost({ likes: 42 });   // push live changes (websocket, polling, ...)
+      card.setPlaybackState({ ... });   // only when options.audio is "external"
+      card.destroy();                   // remove the card AND free its listeners/observers.
+                                        // Call it whenever a card leaves the page.
+
+  POST DATA (only id and title are required)
+  {
+    id: "p_123",
+    url: "/post/p_123",                          // the title links here
+    author: { name: "Display Name", url: "/u/name", avatarUrl: "https://..." },
+    createdAt: "2026-12-01T13:55:00Z",           // ISO string, Date or millisecond timestamp
+    sensitiveTheme: "Theme" | ["A", "B"],        // content-warning text; leave out for none
+    title: "Post title",
+    description: "Long text, clamped behind a Show more button",
+    type: "audio",                               // audio | text | image | video | anything
+    category: "NSFW",                            // SFW | NSFW | PAID | anything
+    audience: "F4M",                             // free-text badge; leave out for none
+    tags: ["tag one", "tag two"],
+    likes: 0, dislikes: 0, comments: 0,
+    myVote: 0,                                   // 1 = liked, -1 = disliked, 0 = no vote
+
+    // OPTIONAL. Leave "media" out entirely for a plain card.
+    media: {
+      kind: "audio",                             // hosted on your platform: shows the player
+      cover: "https://.../cover.jpg",
+      tracks: [{ id: "t1", title: "Track name", plays: 28,
+                 duration: 2145,                 // seconds
+                 src: "https://.../file.mp3",    // leave out if you drive playback yourself
+                 waveform: [0.2, 0.5, 0.9] }]    // optional peaks 0..1 (~100-200 values)
+    }
+    // or, when the audio lives somewhere else:
+    // media: { kind: "external", url: "https://patreon.com/...", label: "Listen on Patreon" }
+  }
+
+  HANDLERS (all optional; a missing handler simply disables that interaction)
+    onVote(post, newVote)                 may return a Promise of { likes, dislikes, myVote }
+    onComments(post)                      comments button clicked
+    onMenu(post, buttonElement)           "..." button clicked
+    onOpen(post, event)                   title clicked (plain left-click only)
+    onAuthorClick(post, event)            author name clicked
+    onTagClick(tag, post, event)          content-tag pill clicked
+    onCategoryClick(category, post, event)
+    onAudienceClick(audience, post, event)
+    onTypeClick(type, post, event)
+    onPlay(track, post)                   a track started playing
+    onPause(track, post, seconds)         playback paused at this position
+    onQueue(track, post)                  "add to queue" icon clicked
+    onMediaComment(text, { timestamp, trackId }, post)   returns a Promise; box clears when it resolves
+
+  OPTIONS
+    tagsCollapsed: 5        tags shown before the "+N more" button
+    descriptionLines: 3     lines shown before the "Show more" button
+    locale: "en"            used for dates and numbers
+    audio: "builtin"        "builtin" = the card plays track.src itself.
+                            "external" = the card never touches audio; you run your own player
+                            and report back with card.setPlaybackState(...)
+-->
+
+<style>
+  /* =====================================================================
+     DESIGN TOKENS
+     Change these variables to re-theme every card at once.
+     ===================================================================== */
+  :root {
+    --post-card-background:        #0d0e12;   /* card surface */
+    --post-card-border:            #1c1e26;   /* thin outline and divider lines */
+    --post-card-text:              #f1f2f6;   /* main text */
+    --post-card-text-secondary:    #aeb2c0;   /* description text, author name */
+    --post-card-text-muted:        #6c7080;   /* timestamps, counters, small labels */
+    --post-card-accent:            #a974f5;   /* purple used for tags, icons, progress */
+    --post-card-chip-background:   #232933;   /* grey pill behind the post type */
+    --post-card-radius:            16px;      /* card corner rounding */
+    --post-card-padding:           20px;      /* inner spacing */
+    --post-card-section-gap:       12px;      /* vertical gap between card sections */
+    --post-card-font:              system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  body { margin: 0; padding: 32px 16px; background: #050608; font-family: var(--post-card-font); }
+
+  /* =====================================================================
+     FEED LAYOUT (1 / 2 / 3 cards per row)
+     JavaScript sets data-columns on .feed-wrapper to the number of columns that
+     currently fit the screen. These rules only react to that attribute.
+     To change the screen widths where 2 and 3 columns appear, edit
+     COLUMN_MINIMUM_SCREEN_WIDTHS in the script (not here).
+     ===================================================================== */
+  .feed-wrapper { margin: 0 auto; max-width: 720px; transition: max-width .2s; }          /* 1 column */
+  .feed-wrapper[data-columns="2"] { max-width: 1040px; }
+  .feed-wrapper[data-columns="3"] { max-width: 1400px; }
+  .feed { display: grid; gap: 16px; grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr)); }
+  .feed-wrapper[data-columns="2"] .feed { --columns: 2; }
+  .feed-wrapper[data-columns="3"] .feed { --columns: 3; }
+
+  /* thin bar above the feed: status text on the left, column switch on the right */
+  .feed-toolbar { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-bottom: 12px; }
+  .feed-status-note { margin-right: auto; font-size: 13px; color: var(--post-card-text-secondary); }
+
+  /* the 1 / 2 / 3 column buttons */
+  .columns-per-row-switch { display: inline-flex; gap: 2px; padding: 3px; background: var(--post-card-background);
+                            border: 1px solid var(--post-card-border); border-radius: 10px; }
+  .columns-per-row-switch button {
+    all: unset; cursor: pointer; display: grid; place-items: center;
+    width: 34px; height: 30px; border-radius: 7px; color: var(--post-card-text-muted);
+  }
+  .columns-per-row-switch button svg { width: 20px; height: 20px; }
+  .columns-per-row-switch button:hover { color: var(--post-card-text-secondary); }
+  .columns-per-row-switch button[aria-pressed="true"] { background: #a974f522; color: var(--post-card-accent); }
+  .columns-per-row-switch button:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 1px; }
+  /* "all: unset" above would otherwise make the hidden attribute stop working */
+  .columns-per-row-switch [hidden], .columns-per-row-switch[hidden] { display: none !important; }
+
+  /* =====================================================================
+     CARD SHELL
+     A card is a vertical stack: body (text) -> media (optional) -> footer (buttons).
+     ===================================================================== */
+  .post-card {
+    background: var(--post-card-background);
+    border: 1px solid var(--post-card-border);
+    border-radius: var(--post-card-radius);
+    color: var(--post-card-text);
+    font-family: var(--post-card-font);
+    display: flex; flex-direction: column;
+  }
+  /* flex: 1 lets the body absorb spare height, so in a multi-column row the footers line up at the bottom */
+  .post-card-body { flex: 1; padding: var(--post-card-padding); display: flex; flex-direction: column; gap: var(--post-card-section-gap); }
+
+  /* ----- header row: avatar, author name, time ago, sensitive theme, "..." menu ----- */
+  .post-card-header { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .post-card-avatar {
+    width: 32px; height: 32px; flex: none; border-radius: 50%;
+    background: var(--post-card-chip-background) center / cover no-repeat;
+    display: grid; place-items: center; font-size: 13px; font-weight: 700; color: var(--post-card-text-secondary);
+  }
+  .post-card-header-details { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 10px; min-width: 0; flex: 1;
+                              font-size: 14px; color: var(--post-card-text-muted); }
+  .post-card-author-name { color: var(--post-card-text-secondary); font-weight: 600; text-decoration: none; }
+  a.post-card-author-name:hover { text-decoration: underline; }
+  /* automatic small dot between the author, the time and the theme */
+  .post-card-header-details > * + *::before { content: "\2022"; margin-right: 10px; color: #3a3d4a; }
+  .post-card-sensitive-theme { display: inline-flex; align-items: center; gap: 5px; }
+  .post-card-sensitive-theme svg { width: 13px; height: 13px; flex: none; }
+  .post-card-menu-button {
+    all: unset; cursor: pointer; display: grid; place-items: center;
+    width: 32px; height: 32px; border-radius: 8px; color: var(--post-card-accent);
+  }
+  .post-card-menu-button:hover { background: #ffffff0d; }
+  .post-card-menu-button:focus-visible, .post-card-text-button:focus-visible, .post-card-action-button:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 2px; }
+
+  /* ----- title and description ----- */
+  .post-card-title { margin: 0; font-size: 20px; line-height: 1.3; font-weight: 700; overflow-wrap: anywhere; }
+  .post-card-title-link { color: inherit; text-decoration: none; }
+  .post-card-title-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+  .post-card-title-link:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 3px; border-radius: 4px; }
+  /* The description is cut to N lines using -webkit-line-clamp (works in all current browsers).
+     N comes from the --post-card-description-lines variable that JavaScript sets from options.descriptionLines. */
+  .post-card-description {
+    margin: 0; font-size: 15.5px; line-height: 1.55; color: var(--post-card-text-secondary);
+    white-space: pre-line; overflow-wrap: anywhere;
+    display: -webkit-box; -webkit-box-orient: vertical;
+    -webkit-line-clamp: var(--post-card-description-lines, 3); overflow: hidden;
+  }
+  /* when the reader presses "Show more", JavaScript sets data-description-expanded="true" and the clamp is lifted */
+  .post-card[data-description-expanded="true"] .post-card-description { display: block; -webkit-line-clamp: unset; }
+
+  /* small grey text buttons: "Show more", "Show less", "+3 more" */
+  .post-card-text-button {
+    all: unset; cursor: pointer; align-self: flex-start;
+    font-size: 13px; font-weight: 600; color: var(--post-card-text-muted);
+  }
+  .post-card-text-button:hover { color: var(--post-card-text-secondary); }
+  /* "all: unset" above would otherwise make the hidden attribute stop working */
+  .post-card [hidden] { display: none !important; }
+
+  /* ----- badges and tags (every one is a rounded pill) ----- */
+  .post-card-badges-and-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+  .post-card-badges-and-tags .post-card-text-button { font-size: 12.5px; }
+  /* Each pill reads its colour from --pill-color; the background and border are tinted versions of it. */
+  .post-card-badge, .post-card-tag {
+    --pill-color: var(--post-card-text-secondary);
+    display: inline-flex; align-items: center;
+    padding: 4px 11px; border-radius: 999px;
+    font-size: 13px; font-weight: 600; line-height: 1.4; white-space: nowrap;
+    color: var(--pill-color);
+    background: color-mix(in srgb, var(--pill-color) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--pill-color) 30%, transparent);
+  }
+  .post-card-badge { font-weight: 700; }
+  .post-card-badge[data-type] { --pill-color: var(--post-card-text); background: var(--post-card-chip-background); border-color: transparent; }
+  /* >>> ADD YOUR OWN COLOURS HERE: one line per category or audience value <<< */
+  .post-card-badge[data-category="SFW"]  { --pill-color: #5ad69a; }
+  .post-card-badge[data-category="NSFW"] { --pill-color: #f0a63a; }
+  .post-card-badge[data-category="PAID"] { --pill-color: #f26d9a; }
+  .post-card-badge[data-audience]        { --pill-color: #4fd6c8; }
+  .post-card-tag { --pill-color: var(--post-card-accent); font-weight: 500; }
+  /* A pill becomes a real <button> only when you pass a click handler; these rules style that case. */
+  button.post-card-badge, button.post-card-tag { font-family: inherit; cursor: pointer; }
+  .is-clickable:hover { background: color-mix(in srgb, var(--pill-color) 26%, transparent); }
+  .is-clickable:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 2px; }
+
+  /* ----- footer: like, dislike, comments ----- */
+  .post-card-footer { border-top: 1px solid var(--post-card-border); padding: 14px var(--post-card-padding); display: flex; gap: 8px; }
+  .post-card-action-button {
+    all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+    padding: 6px 10px; border-radius: 8px; color: var(--post-card-accent);
+    font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
+  .post-card-action-button svg { width: 18px; height: 18px; }
+  .post-card-action-button:hover { background: #ffffff0d; }
+  .post-card-action-button[aria-pressed="true"] { background: #a974f522; }          /* the user's own vote */
+  .post-card-action-button[aria-pressed="true"] svg { fill: currentColor; }
+  .post-card-action-button[aria-busy="true"] { opacity: .6; pointer-events: none; } /* waiting for the server */
+
+  /* =====================================================================
+     MEDIA SECTION (hosted audio player, or the "listen elsewhere" link)
+     ===================================================================== */
+  .post-card-media { background: var(--post-card-media-background, #111218); padding: var(--post-card-padding); display: flex; flex-direction: column; gap: 16px; }
+
+  /* Player layout: [play][title + stats][cover art] on the first row, waveform on the second.
+     The cover art spans both rows so it sits tall on the right, like in the whysper reference. */
+  .post-card-player { display: grid; align-items: center; column-gap: 14px; row-gap: 10px;
+                      grid-template-columns: auto minmax(0, 1fr) auto;
+                      grid-template-areas: "play text cover" "waveform waveform cover"; }
+  .post-card-player.without-cover { grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "play text" "waveform waveform"; }
+  .post-card-play-button {
+    all: unset; cursor: pointer; flex: none; display: grid; place-items: center;
+    width: 44px; height: 44px; border-radius: 50%; color: #fff; grid-area: play;
+    background: linear-gradient(135deg, #8b4df0, #b25cf0);
+  }
+  .post-card-play-button svg { width: 18px; height: 18px; }
+  .post-card-play-button:hover { filter: brightness(1.12); }
+  .post-card-play-button.small { width: 30px; height: 30px; grid-area: auto; }   /* the buttons inside the track list */
+  .post-card-play-button.small svg { width: 13px; height: 13px; }
+  .post-card-play-button:focus-visible, .post-card-queue-button:focus-visible, .post-card-waveform:focus-visible,
+  .post-card-comment-timestamp-toggle:focus-visible, .post-card-external-link:focus-visible { outline: 2px solid var(--post-card-accent); outline-offset: 2px; }
+  .post-card-player-text { grid-area: text; min-width: 0; }
+  .post-card-player-title { font-size: 17px; font-weight: 700; overflow-wrap: anywhere; }
+  .post-card-player-stats { font-size: 13px; color: var(--post-card-text-muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .post-card-cover-art { grid-area: cover; width: 96px; height: 96px; border-radius: 8px; background: var(--post-card-chip-background) center / cover no-repeat; }
+
+  /* Waveform: two identical bar drawings stacked. The bottom one is dim (unplayed). The top one is bright
+     (played) and is clipped from the right so only the part up to --playback-progress (0 to 1) shows. */
+  .post-card-waveform { grid-area: waveform; position: relative; height: 56px; cursor: pointer; touch-action: none;
+                        color: color-mix(in srgb, var(--post-card-accent) 32%, transparent); border-radius: 4px; }
+  .post-card-waveform svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .post-card-waveform .waveform-played { color: var(--post-card-accent); clip-path: inset(0 calc((1 - var(--playback-progress, 0)) * 100%) 0 0); }
+
+  /* "Comment on this post..." pill with the optional clock (timestamp) toggle */
+  .post-card-comment-form { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 999px;
+                            background: color-mix(in srgb, var(--post-card-accent) 9%, #0d0e12);
+                            border: 1px solid color-mix(in srgb, var(--post-card-accent) 22%, transparent); }
+  .post-card-comment-timestamp-toggle { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; padding: 4px 9px; border-radius: 999px;
+                                        font-size: 12px; font-weight: 700; color: var(--post-card-text-muted); font-variant-numeric: tabular-nums; }
+  .post-card-comment-timestamp-toggle svg { width: 15px; height: 15px; }
+  .post-card-comment-timestamp-toggle[aria-pressed="true"] { color: var(--post-card-accent); background: #a974f522; }
+  .post-card-comment-input { all: unset; flex: 1; min-width: 0; font-size: 14px; color: var(--post-card-text); }
+  .post-card-comment-input::placeholder { color: var(--post-card-text-muted); }
+
+  /* Track list (shown only when a post has 2+ tracks). The negative margins make the divider lines
+     run edge to edge while the content keeps the normal padding. */
+  .post-card-track-list { display: flex; flex-direction: column; margin: 0 calc(var(--post-card-padding) * -1) calc(var(--post-card-padding) * -1); padding: 0 var(--post-card-padding); }
+  .post-card-track-row { display: grid; grid-template-columns: auto 18px minmax(0, 1fr) auto auto auto; align-items: center; gap: 12px;
+                         padding: 12px 0; border-top: 1px solid var(--post-card-border); font-size: 14px; }
+  .post-card-track-row:first-child { border-top: 0; }
+  .post-card-track-row .track-number { color: var(--post-card-text-muted); text-align: center; font-size: 13px; }
+  .post-card-track-row .track-title { font-weight: 600; overflow-wrap: anywhere; }
+  .post-card-track-row.is-active .track-title { color: var(--post-card-accent); }       /* the track shown in the player above */
+  .post-card-track-row .track-stat { color: var(--post-card-text-muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .post-card-queue-button { all: unset; cursor: pointer; display: grid; place-items: center; width: 28px; height: 28px; border-radius: 6px; color: var(--post-card-text-muted); }
+  .post-card-queue-button:hover { background: #ffffff0d; color: var(--post-card-text-secondary); }
+  .post-card-queue-button svg { width: 18px; height: 18px; }
+
+  /* "Listen on Patreon" style button for audio hosted elsewhere */
+  .post-card-external-link { display: inline-flex; align-items: center; gap: 8px; align-self: flex-start; text-decoration: none;
+                             padding: 9px 16px; border-radius: 999px; font-size: 14px; font-weight: 700; color: #fff;
+                             background: linear-gradient(135deg, #8b4df0, #b25cf0); }
+  .post-card-external-link svg { width: 16px; height: 16px; }
+  .post-card-external-link:hover { filter: brightness(1.12); }
+
+  /* phones: tighter padding, smaller cover art, hide the per-track play counts */
+  @media (max-width: 520px) {
+    :root { --post-card-padding: 14px; }
+    .post-card-title { font-size: 18px; }
+    .post-card-cover-art { width: 72px; height: 72px; }
+    .post-card-track-row { grid-template-columns: auto 14px minmax(0, 1fr) auto auto; }
+    .post-card-track-row .track-plays-stat { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Demo page skeleton. Your app needs the same three pieces: a wrapper, a toolbar and the feed container. -->
+<main class="feed-wrapper" id="feed-wrapper">
+  <div class="feed-toolbar"><span class="feed-status-note" id="status-note"></span></div>
+  <div class="feed" id="feed"></div>
+</main>
+
+<script>
+/* =====================================================================
+   ICONS
+   Every icon is just the inner markup of a 24x24 SVG. To swap an icon,
+   replace its string; nothing else in the file needs to change.
+   ===================================================================== */
+const ICON_PATHS = {
+  like:    '<path d="M7 11v9H4v-9h3zm2 9V11l4-8c1.2 0 2 .9 2 2v4h4.5a1.5 1.5 0 0 1 1.46 1.84l-1.5 7A1.5 1.5 0 0 1 19 19H9z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>',
+  dislike: '<path d="M17 13V4h3v9h-3zm-2-9v9l-4 8c-1.2 0-2-.9-2-2v-4H4.5a1.5 1.5 0 0 1-1.46-1.84l1.5-7A1.5 1.5 0 0 1 6 5h9z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>',
+  comment: '<path d="M4 5h16v11H9l-5 4V5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/>',
+  dots:    '<circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/>',
+  columns1: '<rect x="6" y="4" width="12" height="16" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/>',
+  columns2: '<rect x="3.5" y="4" width="7.5" height="16" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="13" y="4" width="7.5" height="16" rx="2" stroke="currentColor" stroke-width="1.8" fill="none"/>',
+  columns3: '<rect x="2.5" y="4" width="5" height="16" rx="1.6" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="9.5" y="4" width="5" height="16" rx="1.6" stroke="currentColor" stroke-width="1.8" fill="none"/><rect x="16.5" y="4" width="5" height="16" rx="1.6" stroke="currentColor" stroke-width="1.8" fill="none"/>',
+  play:    '<path d="M8 5.5v13l11-6.5z" fill="currentColor"/>',
+  pause:   '<path d="M7 5h4v14H7zM13 5h4v14h-4z" fill="currentColor"/>',
+  queue:   '<path d="M4 7h11M4 12h11M4 17h6M18 13v6l4-3z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="currentColor"/>',
+  clock:   '<circle cx="12" cy="12" r="8.5" stroke="currentColor" stroke-width="1.8" fill="none"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/>',
+  externalLink: '<path d="M14 4h6v6m0-6L11 13M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" fill="none"/>',
+  warning: '<path d="M12 3l10 18H2L12 3zm0 7v5m0 3v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>'
+};
+
+/* Used when the caller does not pass a value in the options argument of createPostCard. */
+const DEFAULT_OPTIONS = {
+  tagsCollapsed: 5,        // how many tag pills show before "+N more"
+  descriptionLines: 3,     // how many description lines show before "Show more"
+  locale: 'en',            // language for dates and numbers
+  audio: 'builtin'         // "builtin" = this file plays the audio; "external" = your own player does
+};
+
+/* =====================================================================
+   SMALL GENERAL-PURPOSE HELPERS
+   None of these know anything about posts. They just build elements and format values.
+   ===================================================================== */
+
+/* Creates any HTML element with an optional CSS class and optional text.
+   Text is set with textContent, never innerHTML, so post data can never inject HTML or scripts. */
+function createElementWithClass(tagName, className, text) {
+  const element = document.createElement(tagName);
+  if (className) element.className = className;
+  if (text != null) element.textContent = text;
+  return element;
+}
+
+/* Creates one of the SVG icons listed in ICON_PATHS, sized by the CSS of whatever contains it.
+   aria-hidden hides it from screen readers; the button around it carries the accessible label. */
+function createIcon(iconName) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = ICON_PATHS[iconName];   // safe: the markup comes from the constant above, never from post data
+  return svg;
+}
+
+/* "audio" -> "Audio" */
+function capitalizeFirstLetter(text) {
+  return String(text).charAt(0).toUpperCase() + String(text).slice(1);
+}
+
+/* 1240 -> "1.2K", 7 -> "7". Keeps the like / comment counters short. */
+function formatCompactNumber(number, locale) {
+  return new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(number || 0);
+}
+
+/* Turns a date into "14 minutes ago", "3 hours ago", "2 days ago", ...
+   Walks from the largest unit down and uses the first one that fits. */
+function formatTimeAgo(dateValue, locale) {
+  const secondsFromNow = (new Date(dateValue).getTime() - Date.now()) / 1000;   // negative = in the past
+  const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+  const unitsLargestFirst = [['year', 31536000], ['month', 2592000], ['week', 604800], ['day', 86400], ['hour', 3600], ['minute', 60]];
+  for (const [unitName, secondsInUnit] of unitsLargestFirst) {
+    if (Math.abs(secondsFromNow) >= secondsInUnit) return formatter.format(Math.round(secondsFromNow / secondsInUnit), unitName);
+  }
+  return formatter.format(0, 'second');   // less than a minute: "now"
+}
+
+/* 2145 -> "35:45", 3725 -> "1:02:05". Used for track lengths and the playback position. */
+function formatSecondsAsClock(totalSeconds) {
+  const seconds = Math.max(0, Math.floor(totalSeconds || 0));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const secondsPart = seconds % 60;
+  const minutesText = hours ? String(minutes).padStart(2, '0') : String(minutes);   // only pad minutes when hours are shown
+  return (hours ? hours + ':' : '') + minutesText + ':' + String(secondsPart).padStart(2, '0');
+}
+
+/* 28 -> "28 plays", 1 -> "1 play", 12400 -> "12.4K plays" */
+function formatPlaysLabel(playCount, locale) {
+  return `${formatCompactNumber(playCount, locale)} ${playCount === 1 ? 'play' : 'plays'}`;
+}
+
+/* Draws the waveform bars as an SVG. "peaks" is a list of numbers from 0 (silent) to 1 (loudest).
+   Each peak becomes one vertical line centred in a 40-unit-tall box. The viewBox is as wide as the
+   number of peaks, so every bar is exactly 1 unit wide, and preserveAspectRatio="none" stretches the
+   whole drawing to fill whatever width the card has. */
+function createWaveformSvg(peaks, cssClassName) {
+  const peakCount = peaks.length;
+  const svgNamespace = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(svgNamespace, 'svg');
+  svg.setAttribute('viewBox', `0 0 ${peakCount} 40`);
+  svg.setAttribute('preserveAspectRatio', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  if (cssClassName) svg.setAttribute('class', cssClassName);
+
+  const barsPath = document.createElementNS(svgNamespace, 'path');
+  const pathCommands = peaks.map((peak, index) => {
+    const barHeight = Math.max(2, Math.min(1, peak) * 36);          // never thinner than 2 units, never taller than 36
+    const barTop = (40 - barHeight) / 2;                            // centre it vertically
+    return `M${index + 0.5} ${barTop}v${barHeight}`;                // "move to the top of the bar, draw down"
+  });
+  barsPath.setAttribute('d', pathCommands.join(''));
+  barsPath.setAttribute('stroke', 'currentColor');                  // colour comes from CSS (dim or bright)
+  barsPath.setAttribute('stroke-width', '0.6');
+  barsPath.setAttribute('fill', 'none');
+  svg.append(barsPath);
+  return svg;
+}
+
+/* =====================================================================
+   SHARED AUDIO PLAYER (used when options.audio === "builtin")
+   There is ONE <audio> element for the whole page, so two cards can never play at
+   the same time. Whichever card started last is the "listener": it gets told about
+   play/pause/progress/end events. When another card takes over, the previous listener
+   is told "you stopped playing" so its button flips back to the play icon.
+
+   A "listener" is an object with three functions (each card builds its own):
+     onPlayingChanged(isPlaying)
+     onTimeChanged(currentSeconds, totalSeconds)
+     onTrackEnded()
+   ===================================================================== */
+const SharedAudioPlayer = (() => {
+  let audioElement = null;       // created lazily, the first time anything plays
+  let currentListener = null;    // the card that currently owns the audio
+  let currentTrackId = null;     // which of that card's tracks is loaded
+
+  /* Creates the <audio> element once and connects its events to whichever card owns it. */
+  function getOrCreateAudioElement() {
+    if (audioElement) return audioElement;
+    audioElement = new Audio();
+    audioElement.preload = 'none';   // do not download anything until the user presses play
+    audioElement.addEventListener('timeupdate', () => currentListener && currentListener.onTimeChanged(audioElement.currentTime, audioElement.duration));
+    audioElement.addEventListener('play',  () => currentListener && currentListener.onPlayingChanged(true));
+    audioElement.addEventListener('pause', () => currentListener && currentListener.onPlayingChanged(false));
+    audioElement.addEventListener('ended', () => currentListener && currentListener.onTrackEnded());
+    return audioElement;
+  }
+
+  /* The real duration once the browser knows it, otherwise the duration from the post data. */
+  function getTrackDurationSeconds(track) {
+    const browserKnowsDuration = audioElement && isFinite(audioElement.duration) && audioElement.duration;
+    return browserKnowsDuration || track.duration || 0;
+  }
+
+  return {
+    /* Starts (or resumes) a track for a card.
+       startFraction: where to start, 0 to 1.   shouldJumpToFraction: also jump there if this track is already loaded. */
+    playTrack(listener, track, startFraction, shouldJumpToFraction) {
+      const audio = getOrCreateAudioElement();
+      const isSameTrackAlreadyLoaded = currentListener === listener && currentTrackId === track.id;
+
+      // Another card was playing: tell it to show "paused" before we take over.
+      if (currentListener && currentListener !== listener) currentListener.onPlayingChanged(false);
+      currentListener = listener;
+      currentTrackId = track.id;
+
+      if (!isSameTrackAlreadyLoaded) {                       // new track: load it and start from the requested point
+        audio.src = track.src;
+        audio.currentTime = (startFraction || 0) * getTrackDurationSeconds(track);
+      } else if (shouldJumpToFraction) {                     // same track: only move the playhead
+        audio.currentTime = startFraction * getTrackDurationSeconds(track);
+      }
+      audio.play().catch(error => {                          // browsers can refuse (autoplay rules, bad file, offline)
+        console.warn('Playback blocked or failed', error);
+        listener.onPlayingChanged(false);
+      });
+    },
+
+    /* Pauses, but only if this card is the one playing (so one card cannot pause another's audio). */
+    pauseIfOwnedBy(listener) {
+      if (currentListener === listener && audioElement) audioElement.pause();
+    },
+
+    /* Moves the playhead without starting playback (used by the arrow keys on the waveform). */
+    jumpToFractionIfOwnedBy(listener, fraction, track) {
+      if (currentListener === listener && audioElement && currentTrackId === track.id) {
+        audioElement.currentTime = fraction * getTrackDurationSeconds(track);
+      }
+    },
+
+    /* Called when a card is destroyed: stop its audio and forget it. */
+    releaseIfOwnedBy(listener) {
+      if (currentListener !== listener) return;
+      if (audioElement) audioElement.pause();
+      currentListener = null;
+      currentTrackId = null;
+    }
+  };
+})();
+
+/* =====================================================================
+   THE POST CARD
+   createPostCard() returns a ready-to-insert <article>. Everything inside it is a "closure":
+   the helper functions below can all see the same postState, settings and handlers.
+   ===================================================================== */
+function createPostCard(postData, handlers = {}, options = {}) {
+  const settings = { ...DEFAULT_OPTIONS, ...options };   // caller's options win over the defaults
+
+  /* postState is the single source of truth. It starts as the post data plus safe defaults,
+     and every later change (likes, live updates, expand/collapse) goes through it and then
+     calls refreshCardFromState() to repaint. */
+  const postState = {
+    likes: 0, dislikes: 0, comments: 0, myVote: 0, tags: [],
+    ...postData,
+    isDescriptionExpanded: false,     // has the reader pressed "Show more" on the description?
+    areTagsExpanded: false            // has the reader pressed "+N more" on the tags?
+  };
+
+  /* Playback state for the media block: which track is selected, whether it is playing, and how far along. */
+  const firstTrack = ((postState.media && postState.media.tracks) || [])[0];
+  postState.playback = {
+    trackId: firstTrack && firstTrack.id,
+    isPlaying: false,
+    progress: 0,          // 0 to 1
+    currentSeconds: 0
+  };
+
+  let mediaRefs = null;   // pointers to the player's DOM pieces; stays null for cards without hosted audio
+  let cardRefs = null;    // pointers to the card's DOM pieces that change over time (counts, tags, ...)
+
+  /* All event listeners are registered through listenWhileCardExists(). They share one
+     AbortController, so destroy() can remove every one of them with a single abort() call. */
+  const listenerController = new AbortController();
+  function listenWhileCardExists(domNode, eventName, callback) {
+    domNode.addEventListener(eventName, callback, { signal: listenerController.signal });
+  }
+
+  let descriptionResizeObserver;          // re-checks "is the description cut off?" when the size changes
+  let firstRefreshAnimationFrame;         // id of the one-time refresh scheduled right after the card is built
+  let isDestroyed = false;                // lets late async results (a slow vote response) know to do nothing
+
+  /* What SharedAudioPlayer calls on THIS card when something happens to the audio. */
+  const audioListenerForThisCard = {
+    /* The audio started or stopped: update the play/pause icons. */
+    onPlayingChanged(isPlaying) {
+      postState.playback.isPlaying = isPlaying;
+      refreshMediaFromState();
+    },
+    /* The audio moved forward: update the waveform fill and the "0:14 / 35:45" text. */
+    onTimeChanged(currentSeconds, totalSeconds) {
+      const activeTrack = getActiveTrack();
+      if (!activeTrack) return;
+      const knownTotalSeconds = (isFinite(totalSeconds) && totalSeconds) || activeTrack.duration || 0;
+      postState.playback.currentSeconds = currentSeconds;
+      postState.playback.progress = knownTotalSeconds ? Math.min(1, currentSeconds / knownTotalSeconds) : 0;
+      refreshPlaybackProgress();
+    },
+    /* The track finished: continue with the next track of this post, or rewind if it was the last. */
+    onTrackEnded() {
+      const tracks = postState.media.tracks;
+      const finishedIndex = tracks.findIndex(track => track.id === postState.playback.trackId);
+      const nextTrack = tracks[finishedIndex + 1];
+      if (nextTrack) {
+        togglePlayOrSeek(nextTrack);
+      } else {
+        postState.playback.isPlaying = false;
+        postState.playback.progress = 0;
+        postState.playback.currentSeconds = 0;
+        refreshMediaFromState();
+      }
+    }
+  };
+
+  /* Build the card, then attach the public methods to it. */
+  const cardElement = buildCardElement();
+
+  /* PUBLIC: merge new data into the card and repaint it. Example: cardElement.updatePost({ likes: 42 }) */
+  cardElement.updatePost = (changes) => {
+    Object.assign(postState, changes);
+    refreshCardFromState();
+  };
+
+  /* PUBLIC: only for options.audio === "external". Your own player tells the card what it is doing,
+     e.g. { trackId: 't1', isPlaying: true, progress: 0.4, currentSeconds: 14 }. */
+  cardElement.setPlaybackState = (changes) => {
+    Object.assign(postState.playback, changes);
+    refreshMediaFromState();
+  };
+
+  /* PUBLIC: remove the card from the page and release everything it was holding. Call this whenever
+     a card leaves the page (list re-render, virtual scroller recycling it, route change). */
+  cardElement.destroy = () => {
+    isDestroyed = true;                                   // ignore any server response that arrives later
+    SharedAudioPlayer.releaseIfOwnedBy(audioListenerForThisCard);   // stop this card's audio if it was playing
+    listenerController.abort();                           // removes every listener registered above
+    if (descriptionResizeObserver) descriptionResizeObserver.disconnect();
+    cancelAnimationFrame(firstRefreshAnimationFrame);
+    cardRefs = null;
+    cardElement.remove();
+  };
+
+  return cardElement;
+
+  /* -------------------------------------------------------------------
+     BUILDING THE CARD
+     Each section has its own function. To change the layout, edit or reorder the
+     calls inside buildCardElement().
+     ------------------------------------------------------------------- */
+
+  /* Assembles header + title/description + badges/tags + (optional media) + footer. */
+  function buildCardElement() {
+    const card = createElementWithClass('article', 'post-card');
+    card.dataset.postId = postState.id;
+    card.style.setProperty('--post-card-description-lines', settings.descriptionLines);   // read by the CSS clamp
+
+    const headerSection = buildHeaderSection();
+    const titleAndDescriptionSection = buildTitleAndDescriptionSection();
+    const badgesAndTagsSection = buildBadgesAndTagsSection();
+    const footerSection = buildFooterSection();
+
+    // The body holds all the text-like sections; the media block (if any) sits between body and footer.
+    const body = createElementWithClass('div', 'post-card-body');
+    body.append(headerSection.element, titleAndDescriptionSection.titleElement);
+    if (postState.description) body.append(titleAndDescriptionSection.descriptionElement, titleAndDescriptionSection.showMoreButton);
+    body.append(badgesAndTagsSection.element);
+
+    const mediaSection = postState.media ? buildMediaSection() : null;
+    card.append(body, ...(mediaSection ? [mediaSection] : []), footerSection.element);
+
+    // Remember the pieces that change later, so refreshCardFromState() does not have to search the DOM.
+    cardRefs = {
+      titleLink: titleAndDescriptionSection.titleLinkElement,
+      timeAgo: headerSection.timeAgoElement,
+      description: titleAndDescriptionSection.descriptionElement,
+      showMoreButton: titleAndDescriptionSection.showMoreButton,
+      tagPillsContainer: badgesAndTagsSection.tagPillsContainer,
+      tagsToggleButton: badgesAndTagsSection.tagsToggleButton,
+      likeButton: footerSection.likeButton,
+      dislikeButton: footerSection.dislikeButton,
+      commentsButton: footerSection.commentsButton
+    };
+
+    // Paint once right after insertion (so measurements like "is the text cut off?" are real)...
+    firstRefreshAnimationFrame = requestAnimationFrame(refreshCardFromState);
+    // ...and again whenever the description changes size (window resized, web font finished loading).
+    descriptionResizeObserver = new ResizeObserver(refreshCardFromState);
+    descriptionResizeObserver.observe(titleAndDescriptionSection.descriptionElement);
+    return card;
+  }
+
+  /* Top row: avatar, author name, "14 minutes ago", sensitive theme, and the "..." menu button. */
+  function buildHeaderSection() {
+    const header = createElementWithClass('div', 'post-card-header');
+    const author = postState.author || {};
+
+    // Avatar: the image if there is one, otherwise a circle with the author's first letter.
+    const initial = (author.name || '?').trim().charAt(0).toUpperCase();
+    const avatar = createElementWithClass('div', 'post-card-avatar', author.avatarUrl ? '' : initial);
+    if (author.avatarUrl) avatar.style.backgroundImage = `url("${author.avatarUrl}")`;
+
+    const details = createElementWithClass('div', 'post-card-header-details');
+
+    // Author name: a real link when the author has a profile url, plain text otherwise.
+    const authorName = createElementWithClass(author.url ? 'a' : 'span', 'post-card-author-name', author.name || 'Unknown');
+    if (author.url) authorName.href = author.url;
+    listenWhileCardExists(authorName, 'click', event => handlers.onAuthorClick && handlers.onAuthorClick(postState, event));
+
+    // The text of this element is filled in by refreshCardFromState().
+    const timeAgo = createElementWithClass('time', 'post-card-time-ago');
+    details.append(authorName, timeAgo);
+
+    // Sensitive theme (content warning). Accepts one string or a list; a list is joined with " / ".
+    const themeText = [].concat(postState.sensitiveTheme || []).filter(Boolean).join(' / ');
+    if (themeText) {
+      const theme = createElementWithClass('span', 'post-card-sensitive-theme');
+      theme.append(createIcon('warning'), document.createTextNode(themeText));
+      theme.title = 'Content warning';
+      details.append(theme);
+    }
+
+    // The "..." button does nothing by itself; it just reports the click so your app can open its own menu.
+    const menuButton = createElementWithClass('button', 'post-card-menu-button');
+    menuButton.type = 'button';
+    menuButton.setAttribute('aria-label', 'More options');
+    menuButton.append(createIcon('dots'));
+    listenWhileCardExists(menuButton, 'click', () => handlers.onMenu && handlers.onMenu(postState, menuButton));
+
+    header.append(avatar, details, menuButton);
+    return { element: header, timeAgoElement: timeAgo };
+  }
+
+  /* The clickable title, the clamped description and the "Show more" button. */
+  function buildTitleAndDescriptionSection() {
+    // The title is a real link so right-click, "open in new tab" and search engines all work.
+    const titleElement = createElementWithClass('h3', 'post-card-title');
+    const titleLinkElement = createElementWithClass('a', 'post-card-title-link', postState.title);
+    titleLinkElement.href = postState.url || '#';
+    listenWhileCardExists(titleLinkElement, 'click', event => {
+      const wantsNewTabOrWindow = event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0;
+      if (wantsNewTabOrWindow) return;                              // let the browser do its normal thing
+      if (handlers.onOpen) {                                        // your app handles navigation (e.g. a single-page-app router)
+        event.preventDefault();
+        handlers.onOpen(postState, event);
+      } else if (!postState.url) {
+        event.preventDefault();                                     // no url and no handler: do nothing instead of jumping to "#"
+      }
+    });
+    titleElement.append(titleLinkElement);
+
+    // The description's text is clamped by CSS. Whether the button is visible is decided in refreshCardFromState().
+    const descriptionElement = createElementWithClass('p', 'post-card-description', postState.description || '');
+    const showMoreButton = createElementWithClass('button', 'post-card-text-button', 'Show more');
+    showMoreButton.type = 'button';
+    listenWhileCardExists(showMoreButton, 'click', () => {
+      postState.isDescriptionExpanded = !postState.isDescriptionExpanded;
+      refreshCardFromState();
+    });
+    return { titleElement, titleLinkElement, descriptionElement, showMoreButton };
+  }
+
+  /* The pill row: post type, category, audience, then the content tags with their "+N more" button. */
+  function buildBadgesAndTagsSection() {
+    const row = createElementWithClass('div', 'post-card-badges-and-tags');
+
+    // Fixed badges. Each one is only drawn if the post has that field.
+    if (postState.type) {
+      row.append(createPill('post-card-badge', capitalizeFirstLetter(postState.type), { type: postState.type }, handlers.onTypeClick, postState.type));
+    }
+    if (postState.category) {
+      const categoryText = String(postState.category).toUpperCase();                   // "nsfw" -> "NSFW" so the CSS colour rule matches
+      row.append(createPill('post-card-badge', categoryText, { category: categoryText }, handlers.onCategoryClick, postState.category));
+    }
+    if (postState.audience) {
+      row.append(createPill('post-card-badge', postState.audience, { audience: postState.audience }, handlers.onAudienceClick, postState.audience));
+    }
+
+    // Content tags are filled in by refreshCardFromState() because the list changes when "+N more" is pressed.
+    // display: contents makes this wrapper invisible to the layout, so the pills flow in the same row as the badges.
+    const tagPillsContainer = createElementWithClass('span');
+    tagPillsContainer.style.display = 'contents';
+
+    const tagsToggleButton = createElementWithClass('button', 'post-card-text-button');
+    tagsToggleButton.type = 'button';
+    listenWhileCardExists(tagsToggleButton, 'click', () => {
+      postState.areTagsExpanded = !postState.areTagsExpanded;
+      refreshCardFromState();
+    });
+    row.append(tagPillsContainer, tagsToggleButton);
+    return { element: row, tagPillsContainer, tagsToggleButton };
+  }
+
+  /* Bottom row: like, dislike and comments buttons. The numbers are filled in by refreshCardFromState(). */
+  function buildFooterSection() {
+    const footer = createElementWithClass('div', 'post-card-footer');
+    const likeButton = createFooterActionButton('like', 'like', 'Like');
+    const dislikeButton = createFooterActionButton('dislike', 'dislike', 'Dislike');
+    const commentsButton = createFooterActionButton('comments', 'comment', 'Comments');
+
+    listenWhileCardExists(likeButton, 'click', () => handleVoteClick(1));
+    listenWhileCardExists(dislikeButton, 'click', () => handleVoteClick(-1));
+    listenWhileCardExists(commentsButton, 'click', () => handlers.onComments && handlers.onComments(postState));
+
+    footer.append(likeButton, dislikeButton, commentsButton);
+    return { element: footer, likeButton, dislikeButton, commentsButton };
+  }
+
+  /* One footer button: an icon plus a counter. actionName is stored as data-action so tests and CSS can find it. */
+  function createFooterActionButton(actionName, iconName, accessibleLabel) {
+    const button = createElementWithClass('button', 'post-card-action-button');
+    button.type = 'button';
+    button.dataset.action = actionName;
+    button.setAttribute('aria-label', accessibleLabel);
+    button.append(createIcon(iconName), createElementWithClass('span', 'post-card-action-count', '0'));
+    return button;
+  }
+
+  /* Builds one pill (badge or tag). If a click handler was given, the pill is a real <button>;
+     if not, it is a plain <span>, so users are never shown something that looks clickable but does nothing.
+     dataAttributes become data-* attributes (the CSS uses them to colour badges).
+     valueForHandler is what the handler receives, e.g. the tag text. */
+  function createPill(className, text, dataAttributes, clickHandler, valueForHandler) {
+    const pill = createElementWithClass(clickHandler ? 'button' : 'span', className + (clickHandler ? ' is-clickable' : ''), text);
+    if (clickHandler) {
+      pill.type = 'button';
+      listenWhileCardExists(pill, 'click', event => clickHandler(valueForHandler, postState, event));
+    }
+    Object.entries(dataAttributes || {}).forEach(([name, value]) => { pill.dataset[name] = value; });
+    return pill;
+  }
+
+  /* -------------------------------------------------------------------
+     MEDIA SECTION (audio player or external link)
+     ------------------------------------------------------------------- */
+
+  /* The track currently shown in the player: the selected one, or the first one as a fallback. */
+  function getActiveTrack() {
+    const tracks = (postState.media && postState.media.tracks) || [];
+    return tracks.find(track => track.id === postState.playback.trackId) || tracks[0];
+  }
+
+  /* Builds the block between the text and the footer.
+     - media.kind "external": just a "Listen on ..." link button.
+     - media.kind "audio":    the full player (play button, title, waveform, cover, comment box, track list). */
+  function buildMediaSection() {
+    const media = postState.media;
+    const section = createElementWithClass('section', 'post-card-media');
+    section.setAttribute('aria-label', 'Audio');
+
+    // Audio hosted somewhere else: nothing to play here, only a link out (opens in a new tab).
+    if (media.kind === 'external') {
+      const link = createElementWithClass('a', 'post-card-external-link');
+      link.href = media.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';     // stops the opened page from getting access to this one
+      link.append(createIcon('externalLink'), document.createTextNode(media.label || 'Listen'));
+      section.append(link);
+      return section;
+    }
+
+    // Hosted audio: create the object that remembers the player's DOM pieces, then build them one by one.
+    mediaRefs = { renderedWaveformKey: null, renderedTrackListKey: null, trackRows: [] };
+
+    const hasCover = !!media.cover;
+    const player = createElementWithClass('div', 'post-card-player' + (hasCover ? '' : ' without-cover'));
+
+    // Big play/pause button for the selected track.
+    mediaRefs.playButton = createElementWithClass('button', 'post-card-play-button');
+    mediaRefs.playButton.type = 'button';
+    listenWhileCardExists(mediaRefs.playButton, 'click', () => togglePlayOrSeek(getActiveTrack()));
+
+    // Track title and the "28 plays • 35:45" line next to it. Both are filled in by refreshMediaFromState().
+    const textBlock = createElementWithClass('div', 'post-card-player-text');
+    mediaRefs.titleElement = createElementWithClass('div', 'post-card-player-title');
+    mediaRefs.statsElement = createElementWithClass('div', 'post-card-player-stats');
+    textBlock.append(mediaRefs.titleElement, mediaRefs.statsElement);
+
+    // The waveform doubles as a seek bar. role="slider" + tabIndex make it usable with a keyboard and screen readers.
+    mediaRefs.waveform = createElementWithClass('div', 'post-card-waveform');
+    mediaRefs.waveform.tabIndex = 0;
+    mediaRefs.waveform.setAttribute('role', 'slider');
+    mediaRefs.waveform.setAttribute('aria-label', 'Seek');
+    mediaRefs.waveform.setAttribute('aria-valuemin', '0');
+    mediaRefs.waveform.setAttribute('aria-valuemax', '100');
+
+    // Clicking the waveform: work out how far across the click was (0 to 1), jump there and play.
+    listenWhileCardExists(mediaRefs.waveform, 'click', event => {
+      const waveformBox = mediaRefs.waveform.getBoundingClientRect();
+      const clickedFraction = Math.min(1, Math.max(0, (event.clientX - waveformBox.left) / waveformBox.width));
+      togglePlayOrSeek(getActiveTrack(), clickedFraction);
+    });
+    // Left/Right arrow keys: nudge by 5% WITHOUT starting playback.
+    listenWhileCardExists(mediaRefs.waveform, 'keydown', event => {
+      if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+      event.preventDefault();
+      const step = event.key === 'ArrowRight' ? 0.05 : -0.05;
+      const newFraction = Math.min(1, Math.max(0, postState.playback.progress + step));
+      const activeTrack = getActiveTrack();
+      postState.playback.progress = newFraction;
+      postState.playback.currentSeconds = newFraction * ((activeTrack && activeTrack.duration) || 0);
+      if (settings.audio === 'builtin') SharedAudioPlayer.jumpToFractionIfOwnedBy(audioListenerForThisCard, newFraction, activeTrack);
+      refreshPlaybackProgress();
+    });
+
+    player.append(mediaRefs.playButton, textBlock);
+    if (hasCover) {
+      const coverArt = createElementWithClass('div', 'post-card-cover-art');
+      coverArt.style.backgroundImage = `url("${media.cover}")`;
+      player.append(coverArt);
+    }
+    player.append(mediaRefs.waveform);
+    section.append(player);
+
+    // The comment box only exists if the app supplied an onMediaComment handler (otherwise it could not do anything).
+    if (handlers.onMediaComment) section.append(buildTimestampCommentForm());
+
+    // The track list is an empty container for now; buildTrackListRows() fills it (and only when there are 2+ tracks).
+    mediaRefs.trackList = createElementWithClass('div', 'post-card-track-list');
+    section.append(mediaRefs.trackList);
+    return section;
+  }
+
+  /* "Comment on this post..." with a clock button. When the clock is on, the comment is sent together
+     with the current playback position, so the comment can point at a moment in the audio. */
+  function buildTimestampCommentForm() {
+    const form = createElementWithClass('form', 'post-card-comment-form');
+
+    // Clock toggle. aria-pressed is both the on/off state and what the CSS uses to highlight it.
+    mediaRefs.timestampToggle = createElementWithClass('button', 'post-card-comment-timestamp-toggle');
+    mediaRefs.timestampToggle.type = 'button';
+    mediaRefs.timestampToggle.setAttribute('aria-pressed', 'false');
+    mediaRefs.timestampToggle.setAttribute('aria-label', 'Attach the current playback time');
+    mediaRefs.timestampLabel = createElementWithClass('span');          // shows "0:14" while the toggle is on
+    mediaRefs.timestampToggle.append(createIcon('clock'), mediaRefs.timestampLabel);
+    listenWhileCardExists(mediaRefs.timestampToggle, 'click', () => {
+      const isOn = mediaRefs.timestampToggle.getAttribute('aria-pressed') === 'true';
+      mediaRefs.timestampToggle.setAttribute('aria-pressed', !isOn);
+      refreshPlaybackProgress();                                         // updates the "0:14" label immediately
+    });
+
+    const input = createElementWithClass('input', 'post-card-comment-input');
+    input.type = 'text';
+    input.placeholder = 'Comment on this post…';
+    input.setAttribute('aria-label', 'Comment on this post');
+
+    // Pressing Enter submits the form. The box is cleared only after the app's handler succeeds.
+    listenWhileCardExists(form, 'submit', async event => {
+      event.preventDefault();                                            // do not reload the page
+      const commentText = input.value.trim();
+      if (!commentText) return;
+      const timestampIsOn = mediaRefs.timestampToggle.getAttribute('aria-pressed') === 'true';
+      const activeTrack = getActiveTrack();
+      try {
+        await handlers.onMediaComment(
+          commentText,
+          { timestamp: timestampIsOn ? Math.floor(postState.playback.currentSeconds) : null, trackId: activeTrack && activeTrack.id },
+          postState
+        );
+        input.value = '';
+      } catch (error) {
+        console.error('Comment failed', error);                          // keep the text so the user can try again
+      }
+    });
+
+    form.append(mediaRefs.timestampToggle, input);
+    return form;
+  }
+
+  /* Builds the numbered track list (play button, number, title, play count, length, "add to queue").
+     It is rebuilt only when the list of tracks itself changes, NOT on every refresh, so a button the user
+     just clicked keeps keyboard focus. With fewer than 2 tracks there is no list at all. */
+  function buildTrackListRows(tracks) {
+    mediaRefs.trackList.replaceChildren();
+    mediaRefs.trackRows = [];
+    if (tracks.length < 2) return;
+
+    tracks.forEach((track, index) => {
+      const row = createElementWithClass('div', 'post-card-track-row');
+
+      const playButton = createElementWithClass('button', 'post-card-play-button small');
+      playButton.type = 'button';
+      listenWhileCardExists(playButton, 'click', () => togglePlayOrSeek(track));
+
+      const numberElement = createElementWithClass('span', 'track-number', String(index + 1));
+      const titleElement = createElementWithClass('span', 'track-title', track.title);
+      const playsElement = createElementWithClass('span', 'track-stat track-plays-stat');       // text set in refreshMediaFromState()
+      const durationElement = createElementWithClass('span', 'track-stat', formatSecondsAsClock(track.duration));
+
+      const queueButton = createElementWithClass('button', 'post-card-queue-button');
+      queueButton.type = 'button';
+      queueButton.setAttribute('aria-label', 'Add to queue');
+      queueButton.append(createIcon('queue'));
+      listenWhileCardExists(queueButton, 'click', () => handlers.onQueue && handlers.onQueue(track, postState));
+
+      row.append(playButton, numberElement, titleElement, playsElement, durationElement, queueButton);
+      mediaRefs.trackList.append(row);
+      mediaRefs.trackRows.push({ track, rowElement: row, playButton, playsElement });
+    });
+  }
+
+  /* The one function every play/pause/seek action goes through.
+       togglePlayOrSeek(track)           -> play it if it is not playing, pause it if it is
+       togglePlayOrSeek(track, 0.4)      -> jump to 40% and play
+     It updates the state, tells the app (onPlay / onPause), then drives the audio. */
+  function togglePlayOrSeek(track, seekToFraction) {
+    if (!track) return;
+    const playback = postState.playback;
+    const wasThisTrackPlaying = playback.trackId === track.id && playback.isPlaying;
+    const shouldPlay = seekToFraction != null ? true : !wasThisTrackPlaying;   // seeking always (re)starts playback
+
+    // Selecting a different track resets the position to the start.
+    if (playback.trackId !== track.id) {
+      playback.trackId = track.id;
+      playback.progress = 0;
+      playback.currentSeconds = 0;
+    }
+    if (seekToFraction != null) {
+      playback.progress = seekToFraction;
+      playback.currentSeconds = seekToFraction * (track.duration || 0);
+    }
+
+    // Let the app know (e.g. to count a play). onPlay is NOT repeated while seeking inside a track that is already playing.
+    if (shouldPlay && !wasThisTrackPlaying && handlers.onPlay) handlers.onPlay(track, postState);
+    if (!shouldPlay && handlers.onPause) handlers.onPause(track, postState, playback.currentSeconds);
+
+    if (settings.audio === 'builtin' && track.src) {
+      // The shared player does the work and reports back through audioListenerForThisCard.
+      if (shouldPlay) SharedAudioPlayer.playTrack(audioListenerForThisCard, track, playback.progress, seekToFraction != null);
+      else SharedAudioPlayer.pauseIfOwnedBy(audioListenerForThisCard);
+    } else {
+      // "external" mode (or a track with no src): only show what the user asked for;
+      // the host app confirms the real state later through setPlaybackState().
+      playback.isPlaying = shouldPlay;
+    }
+    refreshMediaFromState();
+  }
+
+  /* -------------------------------------------------------------------
+     REPAINTING (state -> screen)
+     Rule of the file: never edit the DOM directly from an event handler. Change postState, then call
+     one of these functions, so the screen can never disagree with the data.
+     ------------------------------------------------------------------- */
+
+  /* Repaints the whole card from postState. Runs after any change: a click, a vote result, a live update, a resize. */
+  function refreshCardFromState() {
+    if (isDestroyed || !cardRefs) return;
+
+    // Title and description (they can change through updatePost).
+    cardRefs.titleLink.textContent = postState.title;
+    cardRefs.titleLink.href = postState.url || '#';
+    if (cardRefs.description.textContent !== (postState.description || '')) cardRefs.description.textContent = postState.description || '';
+    cardElement.dataset.descriptionExpanded = postState.isDescriptionExpanded;   // CSS lifts the line clamp when "true"
+
+    // "14 minutes ago" (hover shows the exact date and time).
+    if (postState.createdAt) {
+      cardRefs.timeAgo.textContent = formatTimeAgo(postState.createdAt, settings.locale);
+      cardRefs.timeAgo.dateTime = new Date(postState.createdAt).toISOString();
+      cardRefs.timeAgo.title = new Date(postState.createdAt).toLocaleString(settings.locale);
+    } else {
+      cardRefs.timeAgo.remove();
+    }
+
+    // Show "Show more" only if the text really is cut off (scrollHeight > clientHeight), or if it is
+    // already expanded (so the reader can collapse it again).
+    const isDescriptionCutOff = cardRefs.description.scrollHeight > cardRefs.description.clientHeight + 1;
+    cardRefs.showMoreButton.hidden = !(isDescriptionCutOff || postState.isDescriptionExpanded);
+    cardRefs.showMoreButton.textContent = postState.isDescriptionExpanded ? 'Show less' : 'Show more';
+
+    // Tags: the first N, or all of them after "+N more" is pressed. The toggle button disappears if everything already fits.
+    const allTags = postState.tags || [];
+    const visibleTags = postState.areTagsExpanded ? allTags : allTags.slice(0, settings.tagsCollapsed);
+    cardRefs.tagPillsContainer.replaceChildren(...visibleTags.map(tag => {
+      const tagText = String(tag).replace(/^#/, '');                              // tolerate data that still has a leading "#"
+      return createPill('post-card-tag', tagText, null, handlers.onTagClick, tagText);
+    }));
+    cardRefs.tagsToggleButton.hidden = allTags.length <= settings.tagsCollapsed;
+    cardRefs.tagsToggleButton.textContent = postState.areTagsExpanded ? 'Show less' : `+${allTags.length - settings.tagsCollapsed} more`;
+
+    // Counters and the highlighted state of the user's own vote.
+    cardRefs.likeButton.querySelector('.post-card-action-count').textContent = formatCompactNumber(postState.likes, settings.locale);
+    cardRefs.dislikeButton.querySelector('.post-card-action-count').textContent = formatCompactNumber(postState.dislikes, settings.locale);
+    cardRefs.commentsButton.querySelector('.post-card-action-count').textContent = formatCompactNumber(postState.comments, settings.locale);
+    cardRefs.likeButton.setAttribute('aria-pressed', postState.myVote === 1);
+    cardRefs.dislikeButton.setAttribute('aria-pressed', postState.myVote === -1);
+
+    refreshMediaFromState();
+  }
+
+  /* Repaints the player's structure and labels: titles, play/pause icons, the track list, the waveform drawing.
+     Does nothing for cards without hosted audio. Runs when the selected track or play state changes. */
+  function refreshMediaFromState() {
+    if (!mediaRefs) return;
+    const tracks = postState.media.tracks || [];
+    const activeTrack = getActiveTrack();
+    if (!activeTrack) return;
+    const playback = postState.playback;
+
+    // Rebuild the track list only if the set of tracks changed (compared by a joined list of ids).
+    const trackListKey = tracks.map(track => track.id).join('|');
+    if (mediaRefs.renderedTrackListKey !== trackListKey) {
+      mediaRefs.renderedTrackListKey = trackListKey;
+      buildTrackListRows(tracks);
+    }
+
+    // Redraw the waveform only when the selected track (or its peaks) changed. Tracks without peaks get a flat placeholder.
+    const waveformKey = activeTrack.id + ':' + (activeTrack.waveform ? activeTrack.waveform.length : 0);
+    if (mediaRefs.renderedWaveformKey !== waveformKey) {
+      mediaRefs.renderedWaveformKey = waveformKey;
+      const peaks = activeTrack.waveform && activeTrack.waveform.length ? activeTrack.waveform : new Array(80).fill(0.28);
+      mediaRefs.waveform.replaceChildren(createWaveformSvg(peaks, 'waveform-unplayed'), createWaveformSvg(peaks, 'waveform-played'));
+    }
+
+    mediaRefs.titleElement.textContent = activeTrack.title;
+    mediaRefs.playButton.setAttribute('aria-label', playback.isPlaying ? 'Pause' : 'Play');
+    mediaRefs.playButton.replaceChildren(createIcon(playback.isPlaying ? 'pause' : 'play'));
+
+    // Track list rows: highlight the active one and show a pause icon on the one that is playing.
+    mediaRefs.trackRows.forEach(row => {
+      const isActive = row.track.id === activeTrack.id;
+      const isPlayingThisRow = isActive && playback.isPlaying;
+      row.rowElement.classList.toggle('is-active', isActive);
+      row.playButton.setAttribute('aria-label', (isPlayingThisRow ? 'Pause ' : 'Play ') + row.track.title);
+      row.playButton.replaceChildren(createIcon(isPlayingThisRow ? 'pause' : 'play'));
+      row.playsElement.textContent = formatPlaysLabel(row.track.plays || 0, settings.locale);
+    });
+
+    refreshPlaybackProgress();
+  }
+
+  /* The lightweight part of the player refresh: the waveform fill and the "0:14 / 35:45" text.
+     Split out because the browser fires 'timeupdate' several times a second, and this is all that needs to change. */
+  function refreshPlaybackProgress() {
+    const activeTrack = getActiveTrack();
+    if (!mediaRefs || !activeTrack) return;
+    const playback = postState.playback;
+
+    // The CSS clips the bright waveform to this fraction.
+    mediaRefs.waveform.style.setProperty('--playback-progress', playback.progress || 0);
+    mediaRefs.waveform.setAttribute('aria-valuenow', Math.round((playback.progress || 0) * 100));
+
+    // Idle: "28 plays • 35:45".  Playing or started: "28 plays • 0:14 / 35:45".
+    const playsText = formatPlaysLabel(activeTrack.plays || 0, settings.locale);
+    const hasStarted = playback.progress > 0 || playback.isPlaying;
+    mediaRefs.statsElement.textContent = hasStarted
+      ? `${playsText} • ${formatSecondsAsClock(playback.currentSeconds)} / ${formatSecondsAsClock(activeTrack.duration)}`
+      : `${playsText} • ${formatSecondsAsClock(activeTrack.duration)}`;
+
+    // The clock toggle in the comment box shows the current time while it is switched on.
+    if (mediaRefs.timestampToggle) {
+      const timestampIsOn = mediaRefs.timestampToggle.getAttribute('aria-pressed') === 'true';
+      mediaRefs.timestampLabel.textContent = timestampIsOn ? formatSecondsAsClock(playback.currentSeconds) : '';
+    }
+  }
+
+  /* -------------------------------------------------------------------
+     VOTING
+     ------------------------------------------------------------------- */
+
+  /* Handles a click on like (+1) or dislike (-1).
+     1. Update the numbers immediately ("optimistic"), so the UI feels instant.
+     2. Ask the app's onVote handler to save it.
+     3. If it returns the server's real numbers, show those. If it fails, roll back to how it was. */
+  async function handleVoteClick(clickedDirection) {
+    const previousValues = { likes: postState.likes, dislikes: postState.dislikes, myVote: postState.myVote };
+    const newVote = postState.myVote === clickedDirection ? 0 : clickedDirection;   // clicking the active button again removes the vote
+
+    // Take the old vote away, then add the new one.
+    if (postState.myVote === 1)  postState.likes--;
+    if (postState.myVote === -1) postState.dislikes--;
+    if (newVote === 1)  postState.likes++;
+    if (newVote === -1) postState.dislikes++;
+    postState.myVote = newVote;
+    refreshCardFromState();
+
+    if (!handlers.onVote) return;                                    // no backend connected: the local change stays
+
+    // While waiting for the server, grey out the buttons so repeated clicks cannot pile up.
+    const voteButtons = [cardRefs.likeButton, cardRefs.dislikeButton];
+    voteButtons.forEach(button => button.setAttribute('aria-busy', 'true'));
+    try {
+      const serverValues = await handlers.onVote(postState, newVote);   // expected: { likes, dislikes, myVote }
+      if (isDestroyed) return;                                          // the card was removed while waiting
+      if (serverValues) Object.assign(postState, serverValues);         // the server's numbers are the truth
+    } catch (error) {
+      if (!isDestroyed) Object.assign(postState, previousValues);       // saving failed: undo
+      console.error('Vote failed', error);
+    } finally {
+      if (!isDestroyed) {
+        voteButtons.forEach(button => button.removeAttribute('aria-busy'));
+        refreshCardFromState();
+      }
+    }
+  }
+}
+
+/* =====================================================================
+   COLUMNS-PER-ROW SWITCH (1 / 2 / 3 cards in a row)
+   Each choice appears only on screens at least this many pixels wide. Edit to taste.
+   ===================================================================== */
+const COLUMN_MINIMUM_SCREEN_WIDTHS = { 1: 0, 2: 760, 3: 1100 };
+
+/* Adds the 1 / 2 / 3 buttons to the toolbar and keeps the feed in sync.
+     feedWrapperElement  the element with class "feed-wrapper" that contains .feed-toolbar and .feed
+   The user's choice is remembered in localStorage. If they later open the site on a smaller screen
+   than their saved choice fits, the layout drops to the largest option that fits, and the saved
+   choice is kept for when they return to a bigger screen. */
+function setupColumnsPerRowSwitch(feedWrapperElement, { storageKey = 'post-card-columns', initialColumns = 1 } = {}) {
+  const toolbar = feedWrapperElement.querySelector('.feed-toolbar');
+  const columnOptions = Object.keys(COLUMN_MINIMUM_SCREEN_WIDTHS).map(Number);          // [1, 2, 3]
+
+  // One media query per option, e.g. "(min-width: 760px)". The browser tells us when each starts or stops matching.
+  const screenWidthQueries = Object.fromEntries(
+    columnOptions.map(columns => [columns, matchMedia(`(min-width: ${COLUMN_MINIMUM_SCREEN_WIDTHS[columns]}px)`)])
+  );
+
+  // The reader's last choice (localStorage can throw in private mode, so it is wrapped in try/catch).
+  let chosenColumns = initialColumns;
+  try { chosenColumns = Number(localStorage.getItem(storageKey)) || initialColumns; } catch (_) {}
+
+  // Build the button group.
+  const buttonGroup = createElementWithClass('div', 'columns-per-row-switch');
+  buttonGroup.setAttribute('role', 'group');
+  buttonGroup.setAttribute('aria-label', 'Cards per row');
+  const buttonsByColumns = {};
+  columnOptions.forEach(columns => {
+    const button = createElementWithClass('button');
+    button.type = 'button';
+    button.setAttribute('aria-label', columns === 1 ? '1 card per row' : `${columns} cards per row`);
+    button.append(createIcon('columns' + columns));
+    button.addEventListener('click', () => {
+      chosenColumns = columns;
+      try { localStorage.setItem(storageKey, columns); } catch (_) {}
+      applyColumnsToFeed();
+    });
+    buttonsByColumns[columns] = button;
+    buttonGroup.append(button);
+  });
+  toolbar.append(buttonGroup);
+
+  /* Works out the columns that can actually be used right now, applies them,
+     and shows only the buttons that make sense on this screen width. */
+  function applyColumnsToFeed() {
+    const columnsThatFit = columnOptions.filter(columns => screenWidthQueries[columns].matches);   // e.g. [1, 2] on a laptop
+    const columnsToUse = Math.max(...columnsThatFit.filter(columns => columns <= chosenColumns));  // the reader's choice, capped to what fits
+    feedWrapperElement.dataset.columns = columnsToUse;                                             // the CSS reacts to this attribute
+    columnOptions.forEach(columns => {
+      buttonsByColumns[columns].hidden = !columnsThatFit.includes(columns);
+      buttonsByColumns[columns].setAttribute('aria-pressed', columns === columnsToUse);
+    });
+    buttonGroup.hidden = columnsThatFit.length < 2;                                                // phones: nothing to choose, hide the switch
+  }
+
+  // Re-apply whenever the window is resized across one of the thresholds.
+  columnOptions.forEach(columns => screenWidthQueries[columns].addEventListener('change', applyColumnsToFeed));
+  applyColumnsToFeed();
+}
+
+/* =====================================================================
+   DEMO  (delete everything below this line when you integrate)
+   It only exists to show the card working: sample posts, a fake backend and a status line.
+   ===================================================================== */
+
+/* Generates a quiet 12-second WAV tone in memory so the Play button really plays something
+   without needing any audio file. Returns a blob: URL usable as track.src. */
+function createQuietToneWavUrl(durationSeconds = 12, frequencyHz = 220) {
+  const sampleRate = 8000;
+  const sampleCount = sampleRate * durationSeconds;
+  const bytes = new Uint8Array(44 + sampleCount);                    // 44-byte WAV header + 8-bit samples
+  const view = new DataView(bytes.buffer);
+  const writeText = (offset, text) => [...text].forEach((character, i) => view.setUint8(offset + i, character.charCodeAt(0)));
+  writeText(0, 'RIFF'); view.setUint32(4, 36 + sampleCount, true); writeText(8, 'WAVE'); writeText(12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true); view.setUint32(28, sampleRate, true); view.setUint16(32, 1, true); view.setUint16(34, 8, true);
+  writeText(36, 'data'); view.setUint32(40, sampleCount, true);
+  for (let i = 0; i < sampleCount; i++) {
+    const fadeInOut = Math.min(1, i / 800, (sampleCount - i) / 800);   // short fades so it does not click
+    bytes[44 + i] = 128 + Math.round(Math.sin(2 * Math.PI * frequencyHz * i / sampleRate) * 10 * fadeInOut);
+  }
+  return URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+}
+
+/* Makes a believable-looking list of waveform peaks. In a real app these are computed from the audio file
+   when it is uploaded and stored with the track. */
+function createFakeWaveformPeaks(peakCount, variationSeed) {
+  return Array.from({ length: peakCount }, (_, i) =>
+    Math.min(1, 0.18 + 0.5 * Math.abs(Math.sin(i / 7 + variationSeed)) * (0.6 + 0.4 * Math.sin(i / 23 + variationSeed * 2)) + 0.18 * Math.abs(Math.sin(i * 1.7 + variationSeed))));
+}
+
+const DEMO_COVER_IMAGE_URL = 'data:image/svg+xml;utf8,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6d4bd1"/><stop offset="1" stop-color="#e079b4"/></linearGradient></defs><rect width="100" height="100" fill="url(#g)"/><circle cx="50" cy="50" r="22" fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="3"/></svg>');
+const DEMO_AUDIO_URL = createQuietToneWavUrl(12);
+const DEMO_NOW = Date.now();
+
+/* Three sample posts: (1) hosted audio with two tracks, (2) a plain text post, (3) audio hosted elsewhere. */
+const demoPosts = [
+  { id: 'p1', url: '/post/p1', author: { name: 'Sample Author' }, createdAt: DEMO_NOW - 14 * 60e3,
+    sensitiveTheme: 'Example warning', title: 'Placeholder title that is long enough to wrap onto a second line in the card',
+    description: 'Placeholder description. It keeps going for several sentences so the clamp has something to cut off. ' +
+      'The card only shows the Show more button when the text really is truncated. ' +
+      'Replace this with real post text from your API. A fourth sentence makes sure it overflows.\n\nWritten by someone else.',
+    type: 'audio', category: 'NSFW', audience: 'F4M',
+    tags: ['tag one', 'tag two', 'a longer tag', 'tag four', 'tag five', 'tag six', 'tag seven', 'tag eight'],
+    likes: 1, dislikes: 0, comments: 0,
+    media: { kind: 'audio', cover: DEMO_COVER_IMAGE_URL, tracks: [
+      { id: 't1', title: 'Placeholder track title', plays: 28, duration: 12, src: DEMO_AUDIO_URL, waveform: createFakeWaveformPeaks(160, 1) },
+      { id: 't2', title: 'Placeholder track title (alt mix)', plays: 5, duration: 12, src: DEMO_AUDIO_URL, waveform: createFakeWaveformPeaks(160, 4) }] } },
+  { id: 'p2', url: '/post/p2', author: { name: 'Another Author', avatarUrl: '' }, createdAt: DEMO_NOW - 3 * 3600e3,
+    title: 'Short post, no warning, few tags', description: 'One short line, so no Show more.',
+    type: 'text', category: 'SFW', audience: 'A4A', tags: ['one', 'two'], likes: 1240, dislikes: 12, comments: 87, myVote: 1 },
+  { id: 'p3', url: '/post/p3', author: { name: 'Paid Creator' }, createdAt: DEMO_NOW - 2 * 86400e3,
+    sensitiveTheme: ['Theme A', 'Theme B'], title: 'Paid post with two warnings',
+    type: 'audio', category: 'PAID', tags: ['alpha', 'beta', 'gamma'], likes: 56, dislikes: 3, comments: 9,
+    media: { kind: 'external', url: 'https://example.com/listen', label: 'Listen on Patreon' } }
+];
+
+/* Writes a message into the status line above the feed. Stands in for "do something in your real app". */
+function showDemoStatusMessage(message) {
+  document.getElementById('status-note').textContent = message;
+}
+
+/* Fake backend. In a real app each of these would call your API (fetch) or router. */
+const demoHandlers = {
+  // Pretend the server took 300 ms and returned the saved numbers.
+  onVote: (post, newVote) => new Promise(resolve => setTimeout(() => {
+    resolve({ likes: post.likes, dislikes: post.dislikes, myVote: newVote });
+  }, 300)),
+  onComments: post => console.log('open comments for', post.id),
+  onMenu: post => console.log('open menu for', post.id),
+  onOpen: post => showDemoStatusMessage(`Open post ${post.id}  (${post.url})`),                        // e.g. router.push(post.url)
+  onTagClick:      (tag, post)      => showDemoStatusMessage(`Filter by tag: ${tag}`),                 // e.g. apply a filter
+  onCategoryClick: (category, post) => showDemoStatusMessage(`Filter by category: ${category}`),
+  onAudienceClick: (audience, post) => showDemoStatusMessage(`Filter by audience: ${audience}`),
+  onTypeClick:     (type, post)     => showDemoStatusMessage(`Filter by type: ${type}`),
+  onPlay:  (track, post)            => showDemoStatusMessage(`Play: ${track.title}  (send a play event to your API)`),
+  onPause: (track, post, seconds)   => showDemoStatusMessage(`Paused at ${Math.floor(seconds)}s`),
+  onQueue: (track, post)            => showDemoStatusMessage(`Queued: ${track.title}`),
+  onMediaComment: (text, details, post) => new Promise(resolve => setTimeout(() => {
+    showDemoStatusMessage(`Comment "${text}"` + (details.timestamp != null ? ` @ ${details.timestamp}s` : '') + ` on ${details.trackId}`);
+    resolve();
+  }, 200))
+};
+
+/* Put the sample posts on the page (twice, so there are enough cards to fill several rows), then add the column switch. */
+const feedElement = document.getElementById('feed');
+[...demoPosts, ...demoPosts.map(post => ({ ...post, id: post.id + 'b', url: post.url + 'b' }))]
+  .forEach(post => feedElement.append(createPostCard(post, demoHandlers)));
+setupColumnsPerRowSwitch(document.getElementById('feed-wrapper'));
+</script>
+</body>
+</html>
