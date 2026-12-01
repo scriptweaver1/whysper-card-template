@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minimal example: core card only</title>
+<!-- The smallest possible setup: just the core card. No audio player, no column switch, no demo. -->
+<link rel="stylesheet" href="post-card.css">
+<style>body { margin: 0; padding: 32px 16px; background: #050608; } #posts { max-width: 720px; margin: 0 auto; display: grid; gap: 16px; }</style>
+</head>
+<body>
+<div id="posts"></div>
+
+<script src="post-card.js"></script>
+<script>
+  // One card with a couple of handlers. Nothing else is needed.
+  const card = createPostCard(
+    { id: 'p1', url: '/post/p1', title: 'Hello', description: 'A very small example.', type: 'text', category: 'SFW',
+      author: { name: 'Someone' }, createdAt: Date.now() - 5 * 60e3, tags: ['one', 'two'], likes: 3, dislikes: 0, comments: 1 },
+    { onVote: async (post, newVote) => ({ likes: post.likes, dislikes: post.dislikes, myVote: newVote }),   // pretend the server saved it
+      onTagClick: tag => alert('filter by ' + tag) }
+  );
+  document.getElementById('posts').append(card);
+</script>
+</body>
+</html>

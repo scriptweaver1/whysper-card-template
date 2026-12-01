@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Post Card Template</title>
+
+<!-- PICK WHAT YOU NEED. Each add-on is a pair of files (one .css, one .js) that you can leave out independently. -->
+<link rel="stylesheet" href="post-card.css">         <!-- CORE card (required) -->
+<link rel="stylesheet" href="post-card-audio.css">   <!-- optional: audio player -->
+<link rel="stylesheet" href="feed-columns.css">      <!-- optional: 1 / 2 / 3 cards per row -->
+
+<!-- demo page background only -->
+<style>body { margin: 0; padding: 32px 16px; background: #050608; font-family: var(--post-card-font); }</style>
+</head>
+<body>
+
+<!-- Demo page skeleton. The column switch needs a wrapper with a toolbar and the feed inside it. -->
+<main class="feed-wrapper" id="feed-wrapper">
+  <div class="feed-toolbar"><span class="feed-status-note" id="status-note"></span></div>
+  <div class="feed" id="feed"></div>
+</main>
+
+<script src="post-card.js"></script>         <!-- CORE card (required) -->
+<script src="post-card-audio.js"></script>   <!-- optional: audio player -->
+<script src="feed-columns.js"></script>      <!-- optional: 1 / 2 / 3 cards per row -->
+<script src="demo.js"></script>              <!-- demo only: delete when you integrate -->
+</body>
+</html>
